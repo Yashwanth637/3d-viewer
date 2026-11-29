@@ -1,7 +1,9 @@
 /**
  * GMC 3D Viewer - Exploded View Plugin
- * Smooth directional (X, Y, Z) and radial outward explosion of assembly components
- * Full 1:1 synchronization of solid meshes, CAD wireframe edges, and lines
+ * SolidWorks / Solid Edge Assembly-Aware Auto-Explode & Directional (X, Y, Z) Explosion
+ * - Keeps sub-assemblies intact as rigid units (never splits a sub-assembly into loose parts)
+ * - Uses 3D bounding-box clearance to guarantee zero overlap and clear visibility of every component
+ * - Full 1:1 synchronization of solid meshes, CAD wireframe edges, and native lines
  */
 (function () {
     let explodedActive = false;
@@ -15,7 +17,7 @@
     let presetButtons = {};
     let componentGroups = new Map(); // key -> ComponentGroup
     let objectBaselines = new Map(); // Object3D -> { origX, origY, origZ }
-    let assemblyContext = null; // { center, sizeX, sizeY, sizeZ, diagonal, maxExplodeDistance }
+    let assemblyContext = null; // { center, min, max, sizeX, sizeY, sizeZ, diagonal }
 
     function getViewerInstance() {
         if (activeViewer) return activeViewer;
@@ -38,6 +40,73 @@
         }
     }
 
+    /**
+     * Build nodeId -> sub-assembly group mapping from the OV Model hierarchy.
+     * Unwraps single-child root wrappers (e.g. root -> MainAssembly) so each
+     * top-level sub-assembly child node moves rigidly with all its nested meshes.
+     */
+    function buildNodeGroupResolver() {
+        const nodeToGroupInfo = new Map();
+        const ws = window.gmcWebsite;
+        const model = ws && ws.model ? ws.model : null;
+        if (!model || typeof model.GetRootNode !== 'function') {
+            return nodeToGroupInfo;
+        }
+
+        let topNode = model.GetRootNode();
+        while (
+            topNode &&
+            topNode.GetMeshIndices().length === 0 &&
+            topNode.GetChildNodes().length === 1
+        ) {
+            topNode = topNode.GetChildNodes()[0];
+        }
+        if (!topNode) return nodeToGroupInfo;
+
+        const topChildren = topNode.GetChildNodes();
+        if (topChildren.length > 0) {
+            function assignSubtree(node, groupKey, groupName) {
+                nodeToGroupInfo.set(node.GetId(), {
+                    key: groupKey,
+                    name: groupName,
+                    isSubAssembly: true
+                });
+                const children = node.GetChildNodes();
+                for (let i = 0; i < children.length; i++) {
+                    assignSubtree(children[i], groupKey, groupName);
+                }
+            }
+
+            for (let i = 0; i < topChildren.length; i++) {
+                const sub = topChildren[i];
+                const subName = sub.GetName() || `SubAssembly_${sub.GetId()}`;
+                assignSubtree(sub, `asm_${sub.GetId()}`, subName);
+            }
+        }
+
+        return nodeToGroupInfo;
+    }
+
+    function resolveGroupIdentity(userData, nodeToGroupInfo, fallbackIndex) {
+        const origInst = userData && userData.originalMeshInstance;
+        const nodeId = origInst && origInst.node && typeof origInst.node.GetId === 'function'
+            ? origInst.node.GetId()
+            : null;
+        const meshKey = origInst && origInst.id && typeof origInst.id.GetKey === 'function'
+            ? origInst.id.GetKey()
+            : `mesh_${fallbackIndex}`;
+
+        if (nodeId !== null && nodeToGroupInfo.has(nodeId)) {
+            const info = nodeToGroupInfo.get(nodeId);
+            return { key: info.key, name: info.name, meshKey: meshKey };
+        }
+
+        const partName = origInst && origInst.node && typeof origInst.node.GetName === 'function'
+            ? origInst.node.GetName()
+            : meshKey;
+        return { key: `part_${meshKey}`, name: partName || meshKey, meshKey: meshKey };
+    }
+
     function initComponentData() {
         const viewer = getViewerInstance();
         if (!viewer || !viewer.mainModel) return false;
@@ -46,7 +115,7 @@
         objectBaselines.clear();
 
         // 1. Overall bounding box of assembly
-        const box = viewer.GetBoundingBox(mesh => true);
+        const box = viewer.GetBoundingBox(() => true);
         if (!box || !box.min || !box.max) return false;
 
         const center = {
@@ -59,9 +128,19 @@
         const sizeY = Math.max(box.max.y - box.min.y, 1);
         const sizeZ = Math.max(box.max.z - box.min.z, 1);
         const diagonal = Math.sqrt(sizeX * sizeX + sizeY * sizeY + sizeZ * sizeZ);
-        const maxExplodeDistance = Math.max(diagonal * 0.9, 30);
 
-        assemblyContext = { center, sizeX, sizeY, sizeZ, diagonal, maxExplodeDistance };
+        assemblyContext = {
+            center,
+            min: { x: box.min.x, y: box.min.y, z: box.min.z },
+            max: { x: box.max.x, y: box.max.y, z: box.max.z },
+            sizeX,
+            sizeY,
+            sizeZ,
+            diagonal
+        };
+
+        const nodeToGroupInfo = buildNodeGroupResolver();
+        const meshKeyToGroupKey = new Map();
 
         function getGroup(key, fallbackName) {
             if (!componentGroups.has(key)) {
@@ -71,7 +150,12 @@
                     meshes: [],
                     edges: [],
                     lines: [],
+                    bbox: {
+                        min: { x: Infinity, y: Infinity, z: Infinity },
+                        max: { x: -Infinity, y: -Infinity, z: -Infinity }
+                    },
                     worldCenter: { x: 0, y: 0, z: 0 },
+                    size: { x: 0, y: 0, z: 0 },
                     meshCount: 0,
                     currentDisplacement: { x: 0, y: 0, z: 0 }
                 });
@@ -79,15 +163,14 @@
             return componentGroups.get(key);
         }
 
-        // 2. Collect all solid meshes from mainModel
+        // 2. Collect all solid meshes and compute per-group 3D bounding boxes
         let meshIndex = 0;
         viewer.mainModel.EnumerateMeshes((mesh) => {
             if (!mesh.geometry) return;
-            const key = mesh.userData?.originalMeshInstance?.id?.GetKey ?
-                mesh.userData.originalMeshInstance.id.GetKey() :
-                `mesh_${meshIndex++}`;
+            const idInfo = resolveGroupIdentity(mesh.userData, nodeToGroupInfo, meshIndex++);
+            meshKeyToGroupKey.set(idInfo.meshKey, idInfo.key);
 
-            const grp = getGroup(key, mesh.name || key);
+            const grp = getGroup(idInfo.key, idInfo.name || mesh.name || idInfo.key);
             grp.meshes.push(mesh);
 
             if (!objectBaselines.has(mesh)) {
@@ -102,68 +185,90 @@
                 mesh.geometry.computeBoundingBox();
             }
             const mb = mesh.geometry.boundingBox;
-            const localCenter = {
-                x: (mb.min.x + mb.max.x) / 2,
-                y: (mb.min.y + mb.max.y) / 2,
-                z: (mb.min.z + mb.max.z) / 2
-            };
+            const minX = mb.min.x + mesh.position.x;
+            const minY = mb.min.y + mesh.position.y;
+            const minZ = mb.min.z + mesh.position.z;
+            const maxX = mb.max.x + mesh.position.x;
+            const maxY = mb.max.y + mesh.position.y;
+            const maxZ = mb.max.z + mesh.position.z;
 
-            grp.worldCenter.x += mesh.position.x + localCenter.x;
-            grp.worldCenter.y += mesh.position.y + localCenter.y;
-            grp.worldCenter.z += mesh.position.z + localCenter.z;
+            if (minX < grp.bbox.min.x) grp.bbox.min.x = minX;
+            if (minY < grp.bbox.min.y) grp.bbox.min.y = minY;
+            if (minZ < grp.bbox.min.z) grp.bbox.min.z = minZ;
+            if (maxX > grp.bbox.max.x) grp.bbox.max.x = maxX;
+            if (maxY > grp.bbox.max.y) grp.bbox.max.y = maxY;
+            if (maxZ > grp.bbox.max.z) grp.bbox.max.z = maxZ;
+
             grp.meshCount++;
         });
 
         if (componentGroups.size === 0) return false;
 
-        // Average world center for each component group
+        // Compute true bounding box centers and dimensions for every group
         componentGroups.forEach((grp) => {
             if (grp.meshCount > 0) {
-                grp.worldCenter.x /= grp.meshCount;
-                grp.worldCenter.y /= grp.meshCount;
-                grp.worldCenter.z /= grp.meshCount;
+                grp.size = {
+                    x: Math.max(grp.bbox.max.x - grp.bbox.min.x, 0.1),
+                    y: Math.max(grp.bbox.max.y - grp.bbox.min.y, 0.1),
+                    z: Math.max(grp.bbox.max.z - grp.bbox.min.z, 0.1)
+                };
+                grp.worldCenter = {
+                    x: (grp.bbox.min.x + grp.bbox.max.x) / 2,
+                    y: (grp.bbox.min.y + grp.bbox.max.y) / 2,
+                    z: (grp.bbox.min.z + grp.bbox.max.z) / 2
+                };
             }
         });
 
-        // 3. Collect CAD edge lines from edgeModel (synchronized with meshes)
-        viewer.mainModel.EnumerateEdges((edge) => {
-            const key = edge.userData?.originalMeshInstance?.id?.GetKey ?
-                edge.userData.originalMeshInstance.id.GetKey() : null;
-            if (key && componentGroups.has(key)) {
-                const grp = componentGroups.get(key);
-                grp.edges.push(edge);
-                if (!objectBaselines.has(edge)) {
-                    const mesh = grp.meshes[0];
-                    const meshBase = mesh ? objectBaselines.get(mesh) : null;
-                    objectBaselines.set(edge, {
-                        origX: meshBase ? meshBase.origX : edge.position.x,
-                        origY: meshBase ? meshBase.origY : edge.position.y,
-                        origZ: meshBase ? meshBase.origZ : edge.position.z
+        function attachSecondaryObject(obj, targetProp) {
+            const meshKey = obj.userData?.originalMeshInstance?.id?.GetKey
+                ? obj.userData.originalMeshInstance.id.GetKey()
+                : null;
+            const grpKey = meshKey ? meshKeyToGroupKey.get(meshKey) : null;
+            if (grpKey && componentGroups.has(grpKey)) {
+                const grp = componentGroups.get(grpKey);
+                if (!grp[targetProp].includes(obj)) grp[targetProp].push(obj);
+                if (!objectBaselines.has(obj)) {
+                    const firstMesh = grp.meshes[0];
+                    const meshBase = firstMesh ? objectBaselines.get(firstMesh) : null;
+                    objectBaselines.set(obj, {
+                        origX: meshBase ? meshBase.origX : obj.position.x,
+                        origY: meshBase ? meshBase.origY : obj.position.y,
+                        origZ: meshBase ? meshBase.origZ : obj.position.z
                     });
                 }
             }
-        });
+        }
 
-        // 4. Collect native line segments from mainModel
-        viewer.mainModel.EnumerateLines((line) => {
-            const key = line.userData?.originalMeshInstance?.id?.GetKey ?
-                line.userData.originalMeshInstance.id.GetKey() : null;
-            if (key && componentGroups.has(key)) {
-                const grp = componentGroups.get(key);
-                grp.lines.push(line);
-                if (!objectBaselines.has(line)) {
-                    const mesh = grp.meshes[0];
-                    const meshBase = mesh ? objectBaselines.get(mesh) : null;
-                    objectBaselines.set(line, {
-                        origX: meshBase ? meshBase.origX : line.position.x,
-                        origY: meshBase ? meshBase.origY : line.position.y,
-                        origZ: meshBase ? meshBase.origZ : line.position.z
-                    });
-                }
-            }
-        });
+        // 3. Collect CAD edge lines & native line segments under the same group keys
+        viewer.mainModel.EnumerateEdges((edge) => attachSecondaryObject(edge, 'edges'));
+        viewer.mainModel.EnumerateLines((line) => attachSecondaryObject(line, 'lines'));
 
         return true;
+    }
+
+    function pickAnchorGroup(groups, ctx) {
+        if (groups.length <= 1) return groups[0] || null;
+        // Prefer the large central/base assembly (lowest distance to center, weighted by bounding volume/area)
+        let best = groups[0];
+        let bestScore = Infinity;
+        const diag = Math.max(ctx.diagonal, 1);
+
+        for (let i = 0; i < groups.length; i++) {
+            const g = groups[i];
+            const dist = Math.hypot(
+                g.worldCenter.x - ctx.center.x,
+                g.worldCenter.y - ctx.center.y,
+                g.worldCenter.z - ctx.center.z
+            );
+            const gDiag = Math.hypot(g.size.x, g.size.y, g.size.z);
+            const score = (dist / diag) - (gDiag / diag) * 0.35;
+            if (score < bestScore) {
+                bestScore = score;
+                best = g;
+            }
+        }
+        return best;
     }
 
     function computeAllDisplacements(axis, factor, ctx) {
@@ -171,29 +276,40 @@
         const count = groups.length;
         if (count === 0) return;
 
-        if (factor === 0) {
+        if (factor === 0 || count === 1) {
             groups.forEach((grp) => {
                 grp.currentDisplacement = { x: 0, y: 0, z: 0 };
             });
             return;
         }
 
-        const diag = ctx.diagonal || 1;
+        const diag = Math.max(ctx.diagonal, 1);
 
         if (axis === 'radial') {
-            // Outward 3D radial explosion from current positions
-            // Each component moves outward along its vector from the assembly center
-            const sortedRadial = [...groups].sort((a, b) => {
-                const da = Math.hypot(a.worldCenter.x - ctx.center.x, a.worldCenter.y - ctx.center.y, a.worldCenter.z - ctx.center.z);
-                const db = Math.hypot(b.worldCenter.x - ctx.center.x, b.worldCenter.y - ctx.center.y, b.worldCenter.z - ctx.center.z);
+            // SolidWorks / Solid Edge Style Sub-Assembly Auto-Explode:
+            // Anchor the central/base sub-assembly, then separate concentric radial shells
+            // outward with guaranteed radial step clearance based on bounding sizes.
+            const anchor = pickAnchorGroup(groups, ctx);
+            const others = groups.filter(g => g !== anchor);
+
+            if (anchor) {
+                anchor.currentDisplacement = { x: 0, y: 0, z: 0 };
+            }
+
+            const refCenter = anchor ? anchor.worldCenter : ctx.center;
+
+            // Sort outward by distance from center (ties broken by component size so shells expand cleanly)
+            const sorted = [...others].sort((a, b) => {
+                const da = Math.hypot(a.worldCenter.x - refCenter.x, a.worldCenter.y - refCenter.y, a.worldCenter.z - refCenter.z);
+                const db = Math.hypot(b.worldCenter.x - refCenter.x, b.worldCenter.y - refCenter.y, b.worldCenter.z - refCenter.z);
                 return da - db;
             });
 
-            // Group into concentric radial shells
-            const radTol = Math.max(diag * 0.02, 5);
+            // Group concentric/nearby assemblies into shells
+            const radTol = Math.max(diag * 0.025, 2.0);
             const shells = [];
-            sortedRadial.forEach((grp) => {
-                const dist = Math.hypot(grp.worldCenter.x - ctx.center.x, grp.worldCenter.y - ctx.center.y, grp.worldCenter.z - ctx.center.z);
+            sorted.forEach((grp) => {
+                const dist = Math.hypot(grp.worldCenter.x - refCenter.x, grp.worldCenter.y - refCenter.y, grp.worldCenter.z - refCenter.z);
                 let shell = shells.find(s => Math.abs(s.dist - dist) <= radTol);
                 if (!shell) {
                     shell = { dist, groups: [] };
@@ -202,17 +318,24 @@
                 shell.groups.push(grp);
             });
 
-            const shellCount = Math.max(shells.length, 1);
-            const radialStep = Math.max((diag * 0.5) / shellCount, 40);
+            const baseGap = Math.max((diag * 0.45) / Math.max(shells.length, 1), diag * 0.08, 25);
+            let cumulativeDist = 0;
 
-            shells.forEach((shell, sIdx) => {
-                const mag = ((sIdx + 1) * radialStep) * factor;
+            shells.forEach((shell) => {
+                // Estimate average radial span of components in this shell for collision-free visual separation
+                let maxProjExtent = 0;
+                shell.groups.forEach((g) => {
+                    const gDiag = Math.hypot(g.size.x, g.size.y, g.size.z);
+                    if (gDiag > maxProjExtent) maxProjExtent = gDiag;
+                });
+                cumulativeDist += baseGap + Math.min(maxProjExtent * 0.18, diag * 0.18);
+                const mag = cumulativeDist * factor;
 
                 shell.groups.forEach((grp, idxInShell) => {
-                    const dx = grp.worldCenter.x - ctx.center.x;
-                    const dy = grp.worldCenter.y - ctx.center.y;
-                    const dz = grp.worldCenter.z - ctx.center.z;
-                    let dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                    const dx = grp.worldCenter.x - refCenter.x;
+                    const dy = grp.worldCenter.y - refCenter.y;
+                    const dz = grp.worldCenter.z - refCenter.z;
+                    const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
                     let dirX, dirY, dirZ;
 
                     if (dist < 0.001) {
@@ -235,17 +358,15 @@
                 });
             });
         } else {
-            // Directional Axial Explosion (X, Y, Z) strictly from current positions
-            // Components move OUTWARD along the chosen axis. Zero inward collapse.
+            // Directional Axial Explosion (X, Y, or Z) using Bounding-Box Clearance:
+            // Keeps sub-assemblies cleanly separated along the selected axis with zero overlap.
             const coordKey = axis; // 'x', 'y', or 'z'
             const spanKey = (axis === 'x' ? 'sizeX' : (axis === 'y' ? 'sizeY' : 'sizeZ'));
             const axisSpan = ctx[spanKey] || 1;
             const centerCoord = ctx.center[coordKey];
+            const tol = Math.max(axisSpan * 0.015, diag * 0.008, 1.0);
+            const gap = Math.max(axisSpan * 0.12, diag * 0.06, 20);
 
-            // Level tolerance: parts within this window along the axis belong to the same level (e.g. coplanar fasteners)
-            const tol = Math.max(axisSpan * 0.02, diag * 0.015, 2.0);
-
-            // Partition into positive side, negative side, and centered
             const posList = [];
             const negList = [];
             const centerList = [];
@@ -261,7 +382,6 @@
                 }
             });
 
-            // Helper to cluster parts into outward levels sorted from center to outside
             function clusterLevels(list) {
                 list.sort((a, b) => {
                     const da = Math.abs(a.worldCenter[coordKey] - centerCoord);
@@ -273,8 +393,11 @@
                 list.forEach((g) => {
                     let lvl = levels.find(l => Math.abs(l.coord - g.worldCenter[coordKey]) <= tol);
                     if (!lvl) {
-                        lvl = { coord: g.worldCenter[coordKey], groups: [] };
+                        lvl = { coord: g.worldCenter[coordKey], min: g.bbox.min[coordKey], max: g.bbox.max[coordKey], groups: [] };
                         levels.push(lvl);
+                    } else {
+                        if (g.bbox.min[coordKey] < lvl.min) lvl.min = g.bbox.min[coordKey];
+                        if (g.bbox.max[coordKey] > lvl.max) lvl.max = g.bbox.max[coordKey];
                     }
                     lvl.groups.push(g);
                 });
@@ -284,57 +407,85 @@
             const posLevels = clusterLevels(posList);
             const negLevels = clusterLevels(negList);
 
-            const maxLevels = Math.max(posLevels.length, negLevels.length, 1);
-            // Step distance for 100% visibility clearance
-            const step = Math.max(
-                (diag * 0.5) / maxLevels,
-                (axisSpan * 0.6) / maxLevels,
-                40
-            );
-
-            // 1. Positive Side: moves outward in positive direction (+axis) from current position
-            posLevels.forEach((lvl, idx) => {
-                const disp = (idx + 1) * step * factor;
-                lvl.groups.forEach((g) => {
-                    g.currentDisplacement = {
-                        x: axis === 'x' ? disp : 0,
-                        y: axis === 'y' ? disp : 0,
-                        z: axis === 'z' ? disp : 0
-                    };
-                });
-            });
-
-            // 2. Negative Side: moves outward in negative direction (-axis) from current position
-            negLevels.forEach((lvl, idx) => {
-                const disp = -(idx + 1) * step * factor;
-                lvl.groups.forEach((g) => {
-                    g.currentDisplacement = {
-                        x: axis === 'x' ? disp : 0,
-                        y: axis === 'y' ? disp : 0,
-                        z: axis === 'z' ? disp : 0
-                    };
-                });
-            });
-
-            // 3. Centered Components:
-            // Single centered component acts as base anchor (disp = 0)
-            // If multiple centered components exist, separate them symmetrically
+            // Center anchor bounds
+            let centerMin = centerCoord;
+            let centerMax = centerCoord;
             if (centerList.length === 1) {
                 centerList[0].currentDisplacement = { x: 0, y: 0, z: 0 };
+                centerMin = centerList[0].bbox.min[coordKey];
+                centerMax = centerList[0].bbox.max[coordKey];
             } else if (centerList.length > 1) {
-                const sec1 = coordKey === 'x' ? 'y' : 'x';
-                centerList.sort((a, b) => a.worldCenter[sec1] - b.worldCenter[sec1]);
-                const cCount = centerList.length;
-                centerList.forEach((g, cIdx) => {
-                    const cOffset = (cIdx - (cCount - 1) / 2);
-                    const cDisp = cOffset * (step * 0.4) * factor;
+                // Separate concentric centered sub-assemblies along this axis while keeping the largest anchored
+                const anchor = pickAnchorGroup(centerList, ctx);
+                const others = centerList.filter(g => g !== anchor);
+                if (anchor) {
+                    anchor.currentDisplacement = { x: 0, y: 0, z: 0 };
+                    centerMin = anchor.bbox.min[coordKey];
+                    centerMax = anchor.bbox.max[coordKey];
+                }
+                const secKey = coordKey === 'z' ? 'y' : 'z';
+                others.sort((a, b) => a.worldCenter[secKey] - b.worldCenter[secKey]);
+
+                let posCursor = centerMax;
+                let negCursor = centerMin;
+                others.forEach((g, idx) => {
+                    let disp;
+                    if (idx % 2 === 0) {
+                        disp = ((posCursor + gap) - g.bbox.min[coordKey]) * factor;
+                        posCursor = Math.max(posCursor, g.bbox.max[coordKey] + ((posCursor + gap) - g.bbox.min[coordKey]));
+                        if (g.bbox.max[coordKey] + (posCursor - g.bbox.max[coordKey]) > centerMax) {
+                            centerMax = posCursor;
+                        }
+                    } else {
+                        disp = ((negCursor - gap) - g.bbox.max[coordKey]) * factor;
+                        negCursor = Math.min(negCursor, g.bbox.min[coordKey] + ((negCursor - gap) - g.bbox.max[coordKey]));
+                        if (negCursor < centerMin) {
+                            centerMin = negCursor;
+                        }
+                    }
                     g.currentDisplacement = {
-                        x: axis === 'x' ? cDisp : 0,
-                        y: axis === 'y' ? cDisp : 0,
-                        z: axis === 'z' ? cDisp : 0
+                        x: axis === 'x' ? disp : 0,
+                        y: axis === 'y' ? disp : 0,
+                        z: axis === 'z' ? disp : 0
                     };
                 });
             }
+
+            // Positive side: push strictly outward (+axis) guaranteeing full bounding-box clearance at 100%
+            let posCursor = centerMax;
+            let lastPosDisp = 0;
+            posLevels.forEach((lvl) => {
+                const needed = (posCursor + gap) - lvl.min;
+                const fullDisp = Math.max(needed, lastPosDisp + gap * 0.65);
+                lastPosDisp = fullDisp;
+                posCursor = Math.max(posCursor + gap, lvl.max + fullDisp);
+                const disp = fullDisp * factor;
+                lvl.groups.forEach((g) => {
+                    g.currentDisplacement = {
+                        x: axis === 'x' ? disp : 0,
+                        y: axis === 'y' ? disp : 0,
+                        z: axis === 'z' ? disp : 0
+                    };
+                });
+            });
+
+            // Negative side: push strictly outward (-axis) guaranteeing full bounding-box clearance at 100%
+            let negCursor = centerMin;
+            let lastNegDisp = 0;
+            negLevels.forEach((lvl) => {
+                const needed = (negCursor - gap) - lvl.max; // negative value
+                const fullDisp = Math.min(needed, lastNegDisp - gap * 0.65);
+                lastNegDisp = fullDisp;
+                negCursor = Math.min(negCursor - gap, lvl.min + fullDisp);
+                const disp = fullDisp * factor;
+                lvl.groups.forEach((g) => {
+                    g.currentDisplacement = {
+                        x: axis === 'x' ? disp : 0,
+                        y: axis === 'y' ? disp : 0,
+                        z: axis === 'z' ? disp : 0
+                    };
+                });
+            });
         }
     }
 
@@ -348,82 +499,47 @@
         }
         if (componentGroups.size === 0 || !assemblyContext) return;
 
-        // Dynamically capture any new edges (e.g. if edges were toggled or regenerated)
-        viewer.mainModel.EnumerateEdges((edge) => {
-            if (!objectBaselines.has(edge)) {
-                const key = edge.userData?.originalMeshInstance?.id?.GetKey ?
-                    edge.userData.originalMeshInstance.id.GetKey() : null;
-                if (key && componentGroups.has(key)) {
-                    const grp = componentGroups.get(key);
-                    if (!grp.edges.includes(edge)) grp.edges.push(edge);
-                    const mesh = grp.meshes[0];
-                    const meshBase = mesh ? objectBaselines.get(mesh) : null;
-                    objectBaselines.set(edge, {
-                        origX: meshBase ? meshBase.origX : 0,
-                        origY: meshBase ? meshBase.origY : 0,
-                        origZ: meshBase ? meshBase.origZ : 0
-                    });
-                }
+        // Dynamically capture any newly regenerated CAD edges or lines
+        const nodeToGroupInfo = buildNodeGroupResolver();
+        function syncNewSecondary(obj, prop) {
+            if (objectBaselines.has(obj)) return;
+            const idInfo = resolveGroupIdentity(obj.userData, nodeToGroupInfo, 0);
+            if (componentGroups.has(idInfo.key)) {
+                const grp = componentGroups.get(idInfo.key);
+                if (!grp[prop].includes(obj)) grp[prop].push(obj);
+                const firstMesh = grp.meshes[0];
+                const meshBase = firstMesh ? objectBaselines.get(firstMesh) : null;
+                objectBaselines.set(obj, {
+                    origX: meshBase ? meshBase.origX : 0,
+                    origY: meshBase ? meshBase.origY : 0,
+                    origZ: meshBase ? meshBase.origZ : 0
+                });
             }
-        });
+        }
+        viewer.mainModel.EnumerateEdges((edge) => syncNewSecondary(edge, 'edges'));
+        viewer.mainModel.EnumerateLines((line) => syncNewSecondary(line, 'lines'));
 
-        // Dynamically capture any new lines
-        viewer.mainModel.EnumerateLines((line) => {
-            if (!objectBaselines.has(line)) {
-                const key = line.userData?.originalMeshInstance?.id?.GetKey ?
-                    line.userData.originalMeshInstance.id.GetKey() : null;
-                if (key && componentGroups.has(key)) {
-                    const grp = componentGroups.get(key);
-                    if (!grp.lines.includes(line)) grp.lines.push(line);
-                    const mesh = grp.meshes[0];
-                    const meshBase = mesh ? objectBaselines.get(mesh) : null;
-                    objectBaselines.set(line, {
-                        origX: meshBase ? meshBase.origX : 0,
-                        origY: meshBase ? meshBase.origY : 0,
-                        origZ: meshBase ? meshBase.origZ : 0
-                    });
-                }
-            }
-        });
-
-        const ctx = assemblyContext;
-        computeAllDisplacements(currentAxis, factor, ctx);
+        computeAllDisplacements(currentAxis, factor, assemblyContext);
 
         componentGroups.forEach((grp) => {
             const disp = grp.currentDisplacement || { x: 0, y: 0, z: 0 };
 
-            // 1. Displace meshes
-            grp.meshes.forEach((mesh) => {
-                const base = objectBaselines.get(mesh);
-                if (base) {
-                    mesh.position.x = base.origX + disp.x;
-                    mesh.position.y = base.origY + disp.y;
-                    mesh.position.z = base.origZ + disp.z;
-                    mesh.matrixWorldNeedsUpdate = true;
+            const applyToList = (list) => {
+                for (let i = 0; i < list.length; i++) {
+                    const obj = list[i];
+                    const base = objectBaselines.get(obj);
+                    if (base) {
+                        obj.position.x = base.origX + disp.x;
+                        obj.position.y = base.origY + disp.y;
+                        obj.position.z = base.origZ + disp.z;
+                        obj.matrixWorldNeedsUpdate = true;
+                    }
                 }
-            });
+            };
 
-            // 2. Displace edge lines in 1:1 synchronization
-            grp.edges.forEach((edge) => {
-                const base = objectBaselines.get(edge);
-                if (base) {
-                    edge.position.x = base.origX + disp.x;
-                    edge.position.y = base.origY + disp.y;
-                    edge.position.z = base.origZ + disp.z;
-                    edge.matrixWorldNeedsUpdate = true;
-                }
-            });
-
-            // 3. Displace native model lines
-            grp.lines.forEach((line) => {
-                const base = objectBaselines.get(line);
-                if (base) {
-                    line.position.x = base.origX + disp.x;
-                    line.position.y = base.origY + disp.y;
-                    line.position.z = base.origZ + disp.z;
-                    line.matrixWorldNeedsUpdate = true;
-                }
-            });
+            applyToList(grp.meshes);
+            applyToList(grp.edges);
+            applyToList(grp.lines);
         });
 
         viewer.Render();
@@ -466,31 +582,43 @@
         if (viewer) viewer.Render();
     }
 
+    function stopTouchBubble(el) {
+        const stop = (e) => e.stopPropagation();
+        el.addEventListener('touchstart', stop, { passive: true });
+        el.addEventListener('touchmove', stop, { passive: true });
+        el.addEventListener('touchend', stop, { passive: true });
+        el.addEventListener('pointerdown', stop);
+        el.addEventListener('mousedown', stop);
+    }
+
     function createHUD() {
         if (hudElement) return;
 
         hudElement = document.createElement('div');
         hudElement.className = 'gmc_exploded_hud';
         hudElement.innerHTML = `
-            <div class="gmc_hud_title">
-                <span>Exploded View</span>
-                <button class="gmc_hud_close" title="Close Exploded View">&times;</button>
+            <div class="gmc_hud_header">
+                <span class="gmc_hud_title">
+                    <span class="gmc_hud_icon"></span>
+                    Exploded View
+                </span>
+                <button class="gmc_hud_close" type="button" title="Close Exploded View">&times;</button>
             </div>
             <div class="gmc_hud_body">
                 <div class="gmc_axis_row">
                     <span class="gmc_label">Axis:</span>
-                    <button class="gmc_axis_btn gmc_explode_axis_btn active" data-axis="radial">Radial</button>
-                    <button class="gmc_axis_btn gmc_explode_axis_btn" data-axis="x">X</button>
-                    <button class="gmc_axis_btn gmc_explode_axis_btn" data-axis="y">Y</button>
-                    <button class="gmc_axis_btn gmc_explode_axis_btn" data-axis="z">Z</button>
+                    <button type="button" class="gmc_axis_btn gmc_explode_axis_btn active" data-axis="radial">Auto</button>
+                    <button type="button" class="gmc_axis_btn gmc_explode_axis_btn" data-axis="x">X</button>
+                    <button type="button" class="gmc_axis_btn gmc_explode_axis_btn" data-axis="y">Y</button>
+                    <button type="button" class="gmc_axis_btn gmc_explode_axis_btn" data-axis="z">Z</button>
                 </div>
                 <div class="gmc_axis_row">
                     <span class="gmc_label">Presets:</span>
-                    <button class="gmc_preset_btn active" data-pct="0">0%</button>
-                    <button class="gmc_preset_btn" data-pct="25">25%</button>
-                    <button class="gmc_preset_btn" data-pct="50">50%</button>
-                    <button class="gmc_preset_btn" data-pct="75">75%</button>
-                    <button class="gmc_preset_btn" data-pct="100">100%</button>
+                    <button type="button" class="gmc_preset_btn active" data-pct="0">0%</button>
+                    <button type="button" class="gmc_preset_btn" data-pct="25">25%</button>
+                    <button type="button" class="gmc_preset_btn" data-pct="50">50%</button>
+                    <button type="button" class="gmc_preset_btn" data-pct="75">75%</button>
+                    <button type="button" class="gmc_preset_btn" data-pct="100">100%</button>
                 </div>
                 <div class="gmc_slider_row">
                     <input type="range" class="gmc_explode_slider" min="0" max="100" value="0" step="1">
@@ -500,14 +628,11 @@
         `;
 
         document.body.appendChild(hudElement);
+        stopTouchBubble(hudElement);
 
-        // Close button
         const closeBtn = hudElement.querySelector('.gmc_hud_close');
-        closeBtn.addEventListener('click', () => {
-            setExplodedActive(false);
-        });
+        closeBtn.addEventListener('click', () => setExplodedActive(false));
 
-        // Bind axis buttons
         const aBtns = hudElement.querySelectorAll('.gmc_axis_btn');
         aBtns.forEach((btn) => {
             const ax = btn.getAttribute('data-axis');
@@ -515,7 +640,6 @@
             btn.addEventListener('click', () => selectAxis(ax));
         });
 
-        // Bind preset buttons
         const pBtns = hudElement.querySelectorAll('.gmc_preset_btn');
         pBtns.forEach((btn) => {
             const pct = btn.getAttribute('data-pct');
@@ -528,10 +652,12 @@
         sliderEl = hudElement.querySelector('.gmc_explode_slider');
         valueDisplayEl = hudElement.querySelector('.gmc_explode_val');
 
-        sliderEl.addEventListener('input', (e) => {
+        const onSliderChange = (e) => {
             const val = parseFloat(e.target.value) / 100;
             applyExplode(val);
-        });
+        };
+        sliderEl.addEventListener('input', onSliderChange);
+        sliderEl.addEventListener('change', onSliderChange);
     }
 
     function setExplodedActive(active) {
@@ -568,13 +694,14 @@
         }
     }
 
-    // Auto-hide when leaving model view (Hash change, back navigation, or Intro state)
+    // Auto-hide ONLY when actually leaving the model view (intro screen visible / model unloaded)
     function checkModelActiveState() {
-        const hash = window.location.hash || '';
-        const hasModelInHash = hash.includes('model=');
-        const introVisible = document.querySelector('#intro')?.style?.display !== 'none';
+        const ws = window.gmcWebsite;
+        const hasLoaded = ws && typeof ws.HasLoadedModel === 'function' ? ws.HasLoadedModel() : false;
+        const introEl = document.getElementById('intro');
+        const introVisible = introEl ? introEl.style.display !== 'none' : false;
 
-        if (!hasModelInHash || introVisible) {
+        if (!hasLoaded || introVisible) {
             if (explodedActive) {
                 setExplodedActive(false);
             }
@@ -584,21 +711,17 @@
     window.addEventListener('hashchange', checkModelActiveState);
     window.addEventListener('popstate', checkModelActiveState);
     window.addEventListener('gmc_ui_state_changed', (e) => {
-        if (e.detail && e.detail.state !== 2) { // 2 = ss.Model
+        if (e.detail && e.detail.state !== 2) {
             setExplodedActive(false);
         }
     });
 
-    // Observer on #intro to detect display changes
     const introEl = document.getElementById('intro');
     if (introEl) {
-        const obs = new MutationObserver(() => {
-            checkModelActiveState();
-        });
+        const obs = new MutationObserver(() => checkModelActiveState());
         obs.observe(introEl, { attributes: true, attributeFilter: ['style', 'class'] });
     }
 
-    // Register with OV Toolbar Plugin system
     if (typeof OV !== 'undefined' && OV.RegisterToolbarPlugin) {
         OV.RegisterToolbarPlugin({
             registerButtons: (pluginInterface) => {

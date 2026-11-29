@@ -17,6 +17,7 @@
     function getViewerInstance() {
         if (activeViewer) return activeViewer;
         if (window.gmcViewer) return window.gmcViewer;
+        if (window.gmcWebsite && window.gmcWebsite.viewer) return window.gmcWebsite.viewer;
         return null;
     }
 
@@ -183,6 +184,13 @@
 
         document.body.appendChild(hudElement);
 
+        const stopBubble = (e) => e.stopPropagation();
+        hudElement.addEventListener('touchstart', stopBubble, { passive: true });
+        hudElement.addEventListener('touchmove', stopBubble, { passive: true });
+        hudElement.addEventListener('touchend', stopBubble, { passive: true });
+        hudElement.addEventListener('pointerdown', stopBubble);
+        hudElement.addEventListener('mousedown', stopBubble);
+
         // Bind events
         hudElement.querySelector('.gmc_hud_close').addEventListener('click', () => {
             setSectionActive(false);
@@ -205,11 +213,13 @@
         sliderEl = hudElement.querySelector('.gmc_section_slider');
         valueDisplayEl = hudElement.querySelector('.gmc_offset_value');
 
-        sliderEl.addEventListener('input', (e) => {
+        const onSliderChange = (e) => {
             currentOffset = parseFloat(e.target.value);
             valueDisplayEl.textContent = `${currentAxis.toUpperCase()}: ${currentOffset.toFixed(2)}`;
             applyClipping();
-        });
+        };
+        sliderEl.addEventListener('input', onSliderChange);
+        sliderEl.addEventListener('change', onSliderChange);
     }
 
     function setSectionActive(active) {
@@ -234,13 +244,14 @@
         }
     }
 
-    // Auto-hide when leaving model view (Hash change, back navigation, or Intro state)
+    // Auto-hide ONLY when leaving model view (intro screen visible / model unloaded)
     function checkModelActiveState() {
-        const hash = window.location.hash || '';
-        const hasModelInHash = hash.includes('model=');
-        const introVisible = document.querySelector('#intro')?.style?.display !== 'none';
+        const ws = window.gmcWebsite;
+        const hasLoaded = ws && typeof ws.HasLoadedModel === 'function' ? ws.HasLoadedModel() : false;
+        const introEl = document.getElementById('intro');
+        const introVisible = introEl ? introEl.style.display !== 'none' : false;
 
-        if (!hasModelInHash || introVisible) {
+        if (!hasLoaded || introVisible) {
             if (sectionActive) {
                 setSectionActive(false);
             }
