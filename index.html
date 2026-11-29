@@ -14,40 +14,90 @@
     <meta property="og:description" content="GMC 3D viewer - A modern solution to visualize, section, and explore 3D models right in your browser.">
 
     <link rel="stylesheet" type="text/css" href="o3dv/o3dv.website.min.css">
-    <link rel="stylesheet" type="text/css" href="css/custom_icons.css?v=2.5">
-    <script type="text/javascript" src="js/step_color_extractor.js?v=2.5"></script>
-    <script type="text/javascript" src="o3dv/o3dv.website.min.js"></script>
-    <script type="text/javascript" src="app_plugins/print3d.js?v=2.5"></script>
-    <script type="text/javascript" src="app_plugins/sectionview.js?v=2.5"></script>
-    <script type="text/javascript" src="app_plugins/explodedview.js?v=2.5"></script>
+    <link rel="stylesheet" type="text/css" href="css/custom_icons.css?v=2.6">
+    <script type="text/javascript" src="js/step_color_extractor.js?v=2.6"></script>
+    <script type="text/javascript" src="o3dv/o3dv.website.min.js?v=2.6"></script>
+    <script type="text/javascript" src="app_plugins/print3d.js?v=2.6"></script>
+    <script type="text/javascript" src="app_plugins/sectionview.js?v=2.6"></script>
+    <script type="text/javascript" src="app_plugins/explodedview.js?v=2.6"></script>
 
     <script type="text/javascript">
         OV.StartWebsite ();
 
         // Android "Open With" and External File Intent Integration
-        window.handleAndroidOpenFile = function (filePath, fileName) {
+        window.__gmcHandledAndroidPaths = window.__gmcHandledAndroidPaths || new Set();
+        window.handleAndroidOpenFile = async function (filePath, fileName) {
+            if (!filePath || window.__gmcHandledAndroidPaths.has(filePath)) return;
+            window.__gmcHandledAndroidPaths.add(filePath);
             console.log('[AndroidBridge] Handling file from Android:', fileName, filePath);
-            if (!filePath) return;
-            const fileUrl = 'https://localhost/_capacitor_file_' + filePath;
-            fetch(fileUrl)
-                .then(res => {
-                    if (!res.ok) throw new Error('Failed to fetch local file: ' + res.statusText);
-                    return res.blob();
-                })
-                .then(blob => {
-                    const file = new File([blob], fileName || 'model.step', { type: 'application/octet-stream' });
-                    function loadWhenReady() {
-                        if (window.gmcWebsite && typeof window.gmcWebsite.LoadModelFromFileList === 'function') {
-                            window.gmcWebsite.LoadModelFromFileList([file]);
-                        } else {
-                            setTimeout(loadWhenReady, 150);
+
+            if (window.AndroidFileBridge && typeof window.AndroidFileBridge.clearPendingFile === 'function') {
+                try { window.AndroidFileBridge.clearPendingFile(); } catch (e) {}
+            }
+
+            async function readViaBridgeFallback(path) {
+                if (!window.AndroidFileBridge || typeof window.AndroidFileBridge.getFileSize !== 'function') {
+                    return null;
+                }
+                const totalSize = window.AndroidFileBridge.getFileSize(path);
+                if (!(totalSize > 0)) return null;
+                const chunkLen = 524288; // 512 KB base64 chunk
+                const out = new Uint8Array(totalSize);
+                let offset = 0;
+                while (offset < totalSize) {
+                    const b64 = window.AndroidFileBridge.readFileBase64Chunk(path, offset, chunkLen);
+                    if (!b64) break;
+                    const bin = atob(b64);
+                    for (let i = 0; i < bin.length && (offset + i) < totalSize; i++) {
+                        out[offset + i] = bin.charCodeAt(i);
+                    }
+                    offset += bin.length;
+                    if (bin.length === 0) break;
+                }
+                return offset > 0 ? out.buffer : null;
+            }
+
+            try {
+                let arrayBuf = null;
+                const encodedPath = filePath.split('/').map(seg => encodeURIComponent(seg)).join('/');
+                const fileUrl = 'https://localhost/_capacitor_file_' + (encodedPath.startsWith('/') ? encodedPath : '/' + encodedPath);
+                try {
+                    const res = await fetch(fileUrl);
+                    const ct = (res.headers.get('content-type') || '').toLowerCase();
+                    if (res.ok && !ct.includes('text/html')) {
+                        const ab = await res.arrayBuffer();
+                        if (ab && ab.byteLength > 0) {
+                            // Verify Capacitor did not accidentally serve index.html
+                            const head = new TextDecoder('latin1').decode(new Uint8Array(ab, 0, Math.min(64, ab.byteLength))).trimStart().toLowerCase();
+                            if (!head.startsWith('<!doctype html') && !head.startsWith('<html')) {
+                                arrayBuf = ab;
+                            }
                         }
                     }
-                    loadWhenReady();
-                })
-                .catch(err => {
-                    console.error('[AndroidBridge] Error loading file:', err);
-                });
+                } catch (fetchErr) {
+                    console.warn('[AndroidBridge] _capacitor_file_ fetch failed, trying Java bridge fallback:', fetchErr);
+                }
+
+                if (!arrayBuf) {
+                    arrayBuf = await readViaBridgeFallback(filePath);
+                }
+                if (!arrayBuf || arrayBuf.byteLength === 0) {
+                    throw new Error('Could not read file bytes from Android storage');
+                }
+
+                const file = new File([arrayBuf], fileName || 'model.step', { type: 'application/octet-stream' });
+                function loadWhenReady() {
+                    if (window.gmcWebsite && typeof window.gmcWebsite.LoadModelFromFileList === 'function') {
+                        window.gmcWebsite.LoadModelFromFileList([file]);
+                    } else {
+                        setTimeout(loadWhenReady, 150);
+                    }
+                }
+                loadWhenReady();
+            } catch (err) {
+                window.__gmcHandledAndroidPaths.delete(filePath);
+                console.error('[AndroidBridge] Error loading file:', err);
+            }
         };
 
         window.onGmcWebsiteReady = function () {

@@ -6,6 +6,7 @@ import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
+import android.util.Base64;
 import android.util.Log;
 import android.view.View;
 import android.webkit.JavascriptInterface;
@@ -21,6 +22,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 
 public class MainActivity extends BridgeActivity {
     private static final String TAG = "GMC3DViewer";
@@ -90,25 +92,59 @@ public class MainActivity extends BridgeActivity {
                     displayName = "imported_model.step";
                 }
 
+                // Strip any path/provider prefixes (e.g. primary:Download/foo.step) and sanitize cache filename
+                int slashIdx = displayName.lastIndexOf('/');
+                if (slashIdx >= 0 && slashIdx + 1 < displayName.length()) {
+                    displayName = displayName.substring(slashIdx + 1);
+                }
+                int colonIdx = displayName.lastIndexOf(':');
+                if (colonIdx >= 0 && colonIdx + 1 < displayName.length()) {
+                    displayName = displayName.substring(colonIdx + 1);
+                }
+                String safeDiskName = System.currentTimeMillis() + "_" + displayName.replaceAll("[^a-zA-Z0-9._-]", "_");
+
                 File cacheDir = new File(getCacheDir(), "opened_models");
                 if (!cacheDir.exists()) {
                     cacheDir.mkdirs();
                 }
 
-                File destFile = new File(cacheDir, displayName);
-                try (InputStream in = getContentResolver().openInputStream(uri);
-                     OutputStream out = new FileOutputStream(destFile)) {
-                    byte[] buffer = new byte[65536];
-                    int len;
-                    while ((len = in.read(buffer)) != -1) {
-                        out.write(buffer, 0, len);
+                // Remove old cached files (> 10 min) so cache doesn't grow unbounded
+                File[] existing = cacheDir.listFiles();
+                if (existing != null) {
+                    long cutoff = System.currentTimeMillis() - 600_000L;
+                    for (File f : existing) {
+                        if (f.isFile() && f.lastModified() < cutoff) {
+                            f.delete();
+                        }
                     }
-                    out.flush();
+                }
+
+                File destFile = new File(cacheDir, safeDiskName);
+                long totalBytes = 0;
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    if (in == null) {
+                        Log.e(TAG, "ContentResolver returned null InputStream for URI: " + uri);
+                        return;
+                    }
+                    try (OutputStream out = new FileOutputStream(destFile)) {
+                        byte[] buffer = new byte[65536];
+                        int len;
+                        while ((len = in.read(buffer)) != -1) {
+                            out.write(buffer, 0, len);
+                            totalBytes += len;
+                        }
+                        out.flush();
+                    }
+                }
+
+                if (totalBytes <= 0 || !destFile.exists()) {
+                    Log.e(TAG, "Copied 0 bytes from URI: " + uri);
+                    return;
                 }
 
                 final String absPath = destFile.getAbsolutePath();
                 final String finalName = displayName;
-                Log.i(TAG, "Copied intent file to: " + absPath + " (" + finalName + ")");
+                Log.i(TAG, "Copied intent file (" + totalBytes + " bytes) to: " + absPath + " (" + finalName + ")");
 
                 runOnUiThread(() -> {
                     pendingFilePath = absPath;
@@ -168,10 +204,54 @@ public class MainActivity extends BridgeActivity {
             pendingFileName = null;
         }
 
+        private File resolveSafeCacheFile(String path) throws Exception {
+            if (path == null) return null;
+            File cacheRoot = new File(getCacheDir(), "opened_models").getCanonicalFile();
+            File target = new File(path).getCanonicalFile();
+            String rootPath = cacheRoot.getPath() + File.separator;
+            if (!target.getPath().startsWith(rootPath) || !target.isFile()) {
+                return null;
+            }
+            return target;
+        }
+
+        @JavascriptInterface
+        public long getFileSize(String path) {
+            try {
+                File f = resolveSafeCacheFile(path);
+                return f != null ? f.length() : -1L;
+            } catch (Exception e) {
+                Log.w(TAG, "getFileSize failed", e);
+                return -1L;
+            }
+        }
+
+        @JavascriptInterface
+        public String readFileBase64Chunk(String path, long offset, int length) {
+            try {
+                File f = resolveSafeCacheFile(path);
+                if (f == null || offset < 0 || length <= 0) return "";
+                long fileLen = f.length();
+                if (offset >= fileLen) return "";
+                int toRead = (int) Math.min(length, fileLen - offset);
+                byte[] buf = new byte[toRead];
+                try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
+                    raf.seek(offset);
+                    raf.readFully(buf);
+                }
+                return Base64.encodeToString(buf, Base64.NO_WRAP);
+            } catch (Exception e) {
+                Log.e(TAG, "readFileBase64Chunk failed", e);
+                return "";
+            }
+        }
+
         @JavascriptInterface
         public void notifyWebReady() {
             if (pendingFilePath != null && pendingFileName != null) {
-                runOnUiThread(() -> sendToWebView(pendingFilePath, pendingFileName));
+                final String p = pendingFilePath;
+                final String n = pendingFileName;
+                runOnUiThread(() -> sendToWebView(p, n));
             }
         }
     }

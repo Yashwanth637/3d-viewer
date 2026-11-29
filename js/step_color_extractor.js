@@ -449,8 +449,155 @@
         matchNode(resultJson.root);
     }
 
+    const LABEL_BEFORE_HASH = new Set([
+        'VECTOR', 'VERTEX_POINT', 'LINE', 'CIRCLE', 'ELLIPSE', 'HYPERBOLA', 'PARABOLA',
+        'AXIS1_PLACEMENT', 'AXIS2_PLACEMENT_2D', 'AXIS2_PLACEMENT_3D',
+        'PLANE', 'CYLINDRICAL_SURFACE', 'CONICAL_SURFACE', 'SPHERICAL_SURFACE', 'TOROIDAL_SURFACE',
+        'SURFACE_OF_LINEAR_EXTRUSION', 'SURFACE_OF_REVOLUTION',
+        'EDGE_CURVE', 'FACE_OUTER_BOUND', 'FACE_BOUND',
+        'MANIFOLD_SOLID_BREP', 'BREP_WITH_VOIDS', 'FACETED_BREP',
+        'SHELL_BASED_SURFACE_MODEL', 'POLYLINE'
+    ]);
+    const LABEL_BEFORE_PAREN = new Set([
+        'CARTESIAN_POINT', 'DIRECTION', 'EDGE_LOOP', 'VERTEX_LOOP', 'POLY_LOOP',
+        'ADVANCED_FACE', 'FACE_SURFACE', 'CLOSED_SHELL', 'OPEN_SHELL',
+        'STYLED_ITEM', 'OVER_RIDING_STYLED_ITEM', 'GEOMETRIC_SET', 'GEOMETRIC_CURVE_SET'
+    ]);
+    const LABEL_BEFORE_STAR_OR_HASH = new Set(['ORIENTED_EDGE']);
+    const LABEL_BEFORE_NUM = new Set(['COLOUR_RGB']);
+    const ALL_LABEL_ENTITIES = new Set([
+        ...LABEL_BEFORE_HASH,
+        ...LABEL_BEFORE_PAREN,
+        ...LABEL_BEFORE_STAR_OR_HASH,
+        ...LABEL_BEFORE_NUM
+    ]);
+
+    function decodeLatin1(u8) {
+        const chunk = 0x8000;
+        const parts = [];
+        for (let i = 0; i < u8.length; i += chunk) {
+            parts.push(String.fromCharCode.apply(null, u8.subarray(i, Math.min(i + chunk, u8.length))));
+        }
+        return parts.join('');
+    }
+
+    function encodeLatin1(str) {
+        const out = new Uint8Array(str.length);
+        for (let i = 0; i < str.length; i++) {
+            out[i] = str.charCodeAt(i) & 0xFF;
+        }
+        return out;
+    }
+
+    /**
+     * Normalize common non-strict ISO-10303-21 STEP quirks (e.g. UTF-8 BOM, missing
+     * inherited `name` label '' on VECTOR/LINE/FACE/BREP entities) that SolidWorks/Solid Edge
+     * tolerate but strict OpenCascade rejects.
+     * @param {ArrayBuffer|Uint8Array} inputBuffer
+     * @returns {Uint8Array}
+     */
+    function sanitizeStepBuffer(inputBuffer) {
+        if (!inputBuffer) return new Uint8Array(0);
+        let u8 = inputBuffer instanceof Uint8Array ? inputBuffer : new Uint8Array(inputBuffer);
+        if (u8.length === 0) return u8;
+
+        // Strip UTF-8 BOM (EF BB BF) before ISO-10303-21 header
+        if (u8.length >= 3 && u8[0] === 0xEF && u8[1] === 0xBB && u8[2] === 0xBF) {
+            u8 = u8.subarray(3);
+        }
+
+        const quickText = decodeLatin1(u8);
+        const suspectRe = /\b(?:VECTOR|VERTEX_POINT|LINE|CIRCLE|ELLIPSE|HYPERBOLA|PARABOLA|AXIS1_PLACEMENT|AXIS2_PLACEMENT_2D|AXIS2_PLACEMENT_3D|PLANE|CYLINDRICAL_SURFACE|CONICAL_SURFACE|SPHERICAL_SURFACE|TOROIDAL_SURFACE|SURFACE_OF_LINEAR_EXTRUSION|SURFACE_OF_REVOLUTION|EDGE_CURVE|ORIENTED_EDGE|EDGE_LOOP|VERTEX_LOOP|POLY_LOOP|FACE_OUTER_BOUND|FACE_BOUND|ADVANCED_FACE|FACE_SURFACE|CLOSED_SHELL|OPEN_SHELL|MANIFOLD_SOLID_BREP|BREP_WITH_VOIDS|FACETED_BREP|SHELL_BASED_SURFACE_MODEL|POLYLINE|CARTESIAN_POINT|DIRECTION|STYLED_ITEM|OVER_RIDING_STYLED_ITEM|GEOMETRIC_SET|GEOMETRIC_CURVE_SET|COLOUR_RGB)\s*\(\s*[#(*0-9.\-+]/;
+        if (!suspectRe.test(quickText)) {
+            return u8;
+        }
+
+        function needsMissingLabel(name, nextCh) {
+            if (!nextCh || nextCh === '\'' || nextCh === '$' || nextCh === ')') return false;
+            if (LABEL_BEFORE_HASH.has(name) && nextCh === '#') return true;
+            if (LABEL_BEFORE_PAREN.has(name) && (nextCh === '(' || nextCh === '#')) return true;
+            if (LABEL_BEFORE_STAR_OR_HASH.has(name) && (nextCh === '*' || nextCh === '#')) return true;
+            if (LABEL_BEFORE_NUM.has(name) && ((nextCh >= '0' && nextCh <= '9') || nextCh === '.' || nextCh === '-' || nextCh === '+')) return true;
+            return false;
+        }
+
+        const outParts = [];
+        let lastEmit = 0;
+        let repairedCount = 0;
+        let i = 0;
+        const len = quickText.length;
+
+        while (i < len) {
+            const c = quickText.charCodeAt(i);
+            if (c === 39) { // '\'' string literal
+                i++;
+                while (i < len) {
+                    if (quickText.charCodeAt(i) === 39) {
+                        if (i + 1 < len && quickText.charCodeAt(i + 1) === 39) {
+                            i += 2;
+                            continue;
+                        }
+                        i++;
+                        break;
+                    }
+                    i++;
+                }
+                continue;
+            }
+            if ((c >= 65 && c <= 90) || c === 95) { // A-Z or _
+                const start = i;
+                i++;
+                while (i < len) {
+                    const ch = quickText.charCodeAt(i);
+                    if ((ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) || ch === 95) {
+                        i++;
+                    } else {
+                        break;
+                    }
+                }
+                const ident = quickText.slice(start, i);
+                if (ALL_LABEL_ENTITIES.has(ident)) {
+                    let p = i;
+                    while (p < len) {
+                        const wc = quickText.charCodeAt(p);
+                        if (wc === 32 || wc === 9 || wc === 13 || wc === 10) p++;
+                        else break;
+                    }
+                    if (p < len && quickText.charCodeAt(p) === 40) { // '('
+                        const openParenEnd = p + 1;
+                        let q = openParenEnd;
+                        while (q < len) {
+                            const wc = quickText.charCodeAt(q);
+                            if (wc === 32 || wc === 9 || wc === 13 || wc === 10) q++;
+                            else break;
+                        }
+                        if (q < len && needsMissingLabel(ident, quickText[q])) {
+                            outParts.push(quickText.slice(lastEmit, openParenEnd));
+                            outParts.push("'',");
+                            lastEmit = openParenEnd;
+                            repairedCount++;
+                        }
+                        i = openParenEnd;
+                    }
+                }
+                continue;
+            }
+            i++;
+        }
+
+        if (repairedCount === 0) {
+            return u8;
+        }
+        outParts.push(quickText.slice(lastEmit));
+        if (global.console && console.info) {
+            console.info('[GMCStepExtractor] Sanitized ' + repairedCount + ' non-strict STEP entities');
+        }
+        return encodeLatin1(outParts.join(''));
+    }
+
     global.GMCStepExtractor = {
         parseStepAppearances,
-        applyStepAppearances
+        applyStepAppearances,
+        sanitizeStepBuffer
     };
 })(window);
