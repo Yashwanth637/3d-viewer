@@ -35,9 +35,13 @@
                 <data android:mimeType="*/*" />
                 <data android:host="*" />
                 <data android:pathPattern=".*\\.step" />
+                <data android:pathPattern=".*\\.step.*" />
                 <data android:pathPattern=".*\\.stp" />
+                <data android:pathPattern=".*\\.stp.*" />
                 <data android:pathPattern=".*\\.STEP" />
+                <data android:pathPattern=".*\\.STEP.*" />
                 <data android:pathPattern=".*\\.STP" />
+                <data android:pathPattern=".*\\.STP.*" />
                 <data android:pathPattern=".*\\.iges" />
                 <data android:pathPattern=".*\\.igs" />
                 <data android:pathPattern=".*\\.IGES" />
